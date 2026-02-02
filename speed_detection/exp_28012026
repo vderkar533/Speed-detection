@@ -1,0 +1,637 @@
+# import cv2
+# import numpy as np
+# import os
+# from ultralytics import YOLO
+
+# # ---------------- RTSP SETTINGS ----------------
+# CCTV_URL = "rtsp://vivek:Vivek%40007@172.16.13.23:554/stream1"
+# #CCTV_URL = "plant_vid_1.mp4"
+
+# SPEED_LIMIT = 20.0
+# VIOLATION_FOLDER = "violations"
+# os.makedirs(VIOLATION_FOLDER, exist_ok=True)
+
+# # ---------------- REAL WORLD DIMENSIONS (meters) ----------------
+# REAL_W = 10.0
+# REAL_L = 90.0
+
+# # ---------------- HOMOGRAPHY ----------------
+# SRC = np.float32([
+#     [820, 360],
+#     [990, 360],
+#     [1500, 1016],
+#     [1100, 1016]
+# ])
+
+# DST = np.float32([
+#     [0, 0],
+#     [REAL_W, 0],
+#     [REAL_W, REAL_L],
+#     [0, REAL_L]
+# ])
+
+# H, _ = cv2.findHomography(SRC, DST)
+# SRC_POLY = SRC.astype(np.int32)
+
+# # ---------------- PERFORMANCE PARAMETERS ----------------
+# FRAME_SCALE = 0.65          # CPU-friendly but stable
+# DETECTION_INTERVAL = 3      # YOLO every N frames
+# MAX_MISSING_FRAMES = 25
+
+# MIN_MOVE_M = 0.5            # ignore tiny jitter
+# MIN_SPEED = 3.0
+# MAX_SPEED = 100.0
+
+# SPEED_ALPHA = 0.2           # smoothing
+# MAX_SPEED_STEP = 1.2
+# SPEED_BIN = 1.0
+
+# # ---------------- YOLO ----------------
+# model = YOLO("yolov8m.pt")  # BEST for CPU
+
+# # ---------------- VIDEO ----------------
+# cap = cv2.VideoCapture(CCTV_URL, cv2.CAP_FFMPEG)
+# cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+
+# FPS = cap.get(cv2.CAP_PROP_FPS)
+# if FPS <= 0:
+#     FPS = 25
+# FRAME_TIME = 1.0 / FPS
+
+# # ---------------- TRACK DATA ----------------
+# history = {}
+# speeds = {}
+# last_boxes = {}
+# last_seen = {}
+# violations_done = set()
+
+# # ---------------- HELPERS ----------------
+# def inside_roi(pt, poly):
+#     return cv2.pointPolygonTest(poly, pt, False) >= 0
+
+# def stabilize_speed(tid, new_speed):
+#     if tid not in speeds:
+#         return round(new_speed / SPEED_BIN) * SPEED_BIN
+
+#     prev = speeds[tid]
+#     diff = new_speed - prev
+
+#     if abs(diff) > MAX_SPEED_STEP:
+#         new_speed = prev + np.sign(diff) * MAX_SPEED_STEP
+
+#     return round(new_speed / SPEED_BIN) * SPEED_BIN
+
+# # ---------------- MAIN LOOP ----------------
+# frame_count = 0
+
+# while cap.isOpened():
+#     ret, frame = cap.read()
+#     if not ret:
+#         continue
+
+#     # -------- YOLO + TRACKING --------
+#     if frame_count % DETECTION_INTERVAL == 0:
+
+#         small = cv2.resize(frame, (0,0), fx=FRAME_SCALE, fy=FRAME_SCALE)
+
+#         results = model.track(
+#             small,
+#             persist=True,
+#             tracker="bytetrack.yaml",
+#             conf=0.55,
+#             classes=[2,3,5,7]
+#         )[0]
+
+#         if results.boxes.id is not None:
+
+#             for box, cls, tid in zip(results.boxes.xyxy,
+#                                      results.boxes.cls,
+#                                      results.boxes.id):
+
+#                 tid = int(tid)
+#                 x1, y1, x2, y2 = map(int, box / FRAME_SCALE)
+
+#                 # -------- FOOT POINT --------
+#                 h = y2 - y1
+#                 foot_y = int(y2 - 0.08 * h)
+
+#                 if int(cls) == 7:
+#                     foot_y = int(y2 - 0.12 * h)
+#                 elif int(cls) == 5:
+#                     foot_y = int(y2 - 0.10 * h)
+
+#                 foot = (int((x1 + x2) // 2), foot_y)
+
+#                 if not inside_roi(foot, SRC_POLY):
+#                     continue
+
+#                 world_pt = cv2.perspectiveTransform(
+#                     np.array([[[foot[0], foot[1]]]], dtype=np.float32), H
+#                 )[0][0]
+
+#                 # -------- SPEED LOGIC --------
+#                 if tid not in history:
+#                     history[tid] = []
+
+#                 history[tid].append((world_pt, frame_count))
+#                 history[tid] = history[tid][-20:]
+
+#                 if len(history[tid]) >= 12:
+#                     p1, f1 = history[tid][0]
+#                     p2, f2 = history[tid][-1]
+
+#                     dist = abs(p2[1] - p1[1])   # forward motion only
+#                     dt = (f2 - f1) * FRAME_TIME
+
+#                     if dt > 0 and dist > MIN_MOVE_M:
+#                         raw_speed = (dist / dt) * 3.6
+
+#                         if MIN_SPEED < raw_speed < MAX_SPEED:
+#                             smooth = (
+#                                 raw_speed if tid not in speeds
+#                                 else SPEED_ALPHA * raw_speed + (1 - SPEED_ALPHA) * speeds[tid]
+#                             )
+#                             speeds[tid] = stabilize_speed(tid, smooth)
+
+#                 last_boxes[tid] = (x1, y1, x2, y2)
+#                 last_seen[tid] = frame_count
+
+#     # -------- CLEANUP --------
+#     for tid in list(last_boxes.keys()):
+#         if frame_count - last_seen.get(tid, 0) > MAX_MISSING_FRAMES:
+#             history.pop(tid, None)
+#             speeds.pop(tid, None)
+#             last_boxes.pop(tid, None)
+#             last_seen.pop(tid, None)
+#             violations_done.discard(tid)
+
+#     # -------- DRAW --------
+#     cv2.polylines(frame, [SRC_POLY], True, (0,0,255), 2)
+
+#     for tid, (x1, y1, x2, y2) in last_boxes.items():
+#         cv2.rectangle(frame, (x1, y1), (x2, y2), (0,255,0), 2)
+
+#         if tid in speeds:
+#             speed = speeds[tid]
+#             cv2.putText(frame, f"{speed:.0f} km/h",
+#                         (x1, max(y1-10, 20)),
+#                         cv2.FONT_HERSHEY_SIMPLEX,
+#                         0.8, (0,255,255), 2)
+
+#             if speed > SPEED_LIMIT and tid not in violations_done:
+#                 crop = frame[y1:y2, x1:x2]
+#                 fname = os.path.join(VIOLATION_FOLDER, f"{tid}_{frame_count}.jpg")
+#                 cv2.imwrite(fname, crop)
+#                 violations_done.add(tid)
+
+#     cv2.imshow("RTSP Speed Detection (CPU Optimized)",
+#                cv2.resize(frame, (1280,720)))
+
+#     frame_count += 1
+#     if cv2.waitKey(1) & 0xFF == 27:
+#         break
+
+# cap.release()
+# cv2.destroyAllWindows()
+
+
+
+
+# --------------------------------------------------------------------------------------------------------
+
+
+# import cv2
+# import numpy as np
+# import os
+# from ultralytics import YOLO
+
+# # ================== RTSP SETTINGS ==================
+# CCTV_URL = "rtsp://vivek:Vivek%40007@172.16.13.23:554/stream1"
+# #CCTV_URL = "plant_vid_1.mp4"
+
+# SPEED_LIMIT = 20.0
+# VIOLATION_FOLDER = "violations"
+# os.makedirs(VIOLATION_FOLDER, exist_ok=True)
+
+# # ================== REAL WORLD DIMENSIONS (meters) ==================
+# REAL_W = 10.0
+# REAL_L = 90.0
+
+# # ================== HOMOGRAPHY ==================
+# SRC = np.float32([
+#     [820, 360],
+#     [990, 360],
+#     [1500, 1016],
+#     [1100, 1016]
+# ])
+
+# DST = np.float32([
+#     [0, 0],
+#     [REAL_W, 0],
+#     [REAL_W, REAL_L],
+#     [0, REAL_L]
+# ])
+
+# H, _ = cv2.findHomography(SRC, DST)
+# SRC_POLY = SRC.astype(np.int32)
+
+# # ================== PERFORMANCE PARAMETERS ==================
+# FRAME_SCALE = 1
+# DETECTION_INTERVAL = 1
+# MAX_MISSING_FRAMES = 5
+
+# MIN_MOVE_M = 0.5
+# MIN_SPEED = 3.0
+# MAX_SPEED = 100.0
+
+# SPEED_ALPHA = 0.29
+# MAX_SPEED_STEP = 1.2
+# SPEED_BIN = 1.0
+
+# # ================== YOLO ==================
+# model = YOLO("yolov8n.pt")
+
+# # ================== VIDEO ==================
+# cap = cv2.VideoCapture(CCTV_URL, cv2.CAP_FFMPEG)
+# cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+
+# FPS = cap.get(cv2.CAP_PROP_FPS)
+# if FPS <= 0:
+#     FPS = 25
+# FRAME_TIME = 1.0 / FPS
+
+# # ================== TRACK DATA ==================
+# history = {}
+# speeds = {}
+# last_boxes = {}
+# last_seen = {}
+# violations_done = set()
+
+# # ================== HELPERS ==================
+# def inside_roi(pt, poly):
+#     return cv2.pointPolygonTest(poly, pt, False) >= 0
+
+# def stabilize_speed(tid, new_speed):
+#     if tid not in speeds:
+#         return round(new_speed / SPEED_BIN) * SPEED_BIN
+
+#     prev = speeds[tid]
+#     diff = new_speed - prev
+
+#     if abs(diff) > MAX_SPEED_STEP:
+#         new_speed = prev + np.sign(diff) * MAX_SPEED_STEP
+
+#     return round(new_speed / SPEED_BIN) * SPEED_BIN
+
+# def id_color(tid):
+#     np.random.seed(tid)
+#     return tuple(int(x) for x in np.random.randint(60,255,3))
+
+# # ================== MAIN LOOP ==================
+# frame_count = 0
+
+# while cap.isOpened():
+#     ret, frame = cap.read()
+#     if not ret:
+#         continue
+
+#     # -------- DETECTION + TRACKING --------
+#     if frame_count % DETECTION_INTERVAL == 0:
+
+#         small = cv2.resize(frame, (0,0), fx=FRAME_SCALE, fy=FRAME_SCALE)
+
+#         results = model.track(
+#             small,
+#             persist=True,
+#             tracker="bytetrack.yaml",
+#             conf=0.55,
+#             classes=[2,3,5,7]
+#         )[0]
+
+#         if results.boxes.id is not None:
+#             for box, cls, tid in zip(
+#                 results.boxes.xyxy,
+#                 results.boxes.cls,
+#                 results.boxes.id
+#             ):
+
+#                 tid = int(tid)
+#                 x1, y1, x2, y2 = map(int, box / FRAME_SCALE)
+
+#                 # -------- FOOT POINT --------
+#                 h = y2 - y1
+#                 foot_y = int(y2 - 0.08 * h)
+
+#                 if int(cls) == 7:
+#                     foot_y = int(y2 - 0.12 * h)
+#                 elif int(cls) == 5:
+#                     foot_y = int(y2 - 0.10 * h)
+
+#                 foot = (int((x1 + x2) // 2), foot_y)
+
+#                 if not inside_roi(foot, SRC_POLY):
+#                     continue
+
+#                 world_pt = cv2.perspectiveTransform(
+#                     np.array([[[foot[0], foot[1]]]], dtype=np.float32), H
+#                 )[0][0]
+
+#                 # -------- SPEED LOGIC --------
+#                 if tid not in history:
+#                     history[tid] = []
+
+#                 history[tid].append((world_pt, frame_count))
+#                 history[tid] = history[tid][-20:]
+
+#                 if len(history[tid]) >= 12:
+#                     p1, f1 = history[tid][0]
+#                     p2, f2 = history[tid][-1]
+
+#                     dist = abs(p2[1] - p1[1])
+#                     dt = (f2 - f1) * FRAME_TIME
+
+#                     if dt > 0 and dist > MIN_MOVE_M:
+#                         raw_speed = (dist / dt) * 3.6
+
+#                         if MIN_SPEED < raw_speed < MAX_SPEED:
+#                             smooth = (
+#                                 raw_speed if tid not in speeds
+#                                 else SPEED_ALPHA * raw_speed + (1 - SPEED_ALPHA) * speeds[tid]
+#                             )
+#                             speeds[tid] = stabilize_speed(tid, smooth)
+
+#                 last_boxes[tid] = (x1, y1, x2, y2)
+#                 last_seen[tid] = frame_count
+
+#     # -------- CLEANUP --------
+#     for tid in list(last_boxes.keys()):
+#         if frame_count - last_seen.get(tid, 0) > MAX_MISSING_FRAMES:
+#             history.pop(tid, None)
+#             speeds.pop(tid, None)
+#             last_boxes.pop(tid, None)
+#             last_seen.pop(tid, None)
+#             violations_done.discard(tid)
+
+#     # -------- DRAW --------
+#     cv2.polylines(frame, [SRC_POLY], True, (0,0,255), 2)
+
+#     for tid, (x1, y1, x2, y2) in last_boxes.items():
+#         color = id_color(tid)
+#         cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
+
+#         if tid in speeds:
+#             speed = speeds[tid]
+
+#             label = f"ID {tid} | {speed:.0f} km/h"
+#             (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.7, 2)
+
+#             tx = x1
+#             ty = max(y1 - 10, 20)
+
+#             cv2.rectangle(
+#                 frame,
+#                 (tx, ty - th - 6),
+#                 (tx + tw + 6, ty),
+#                 (0, 0, 0),
+#                 -1
+#             )
+
+#             cv2.putText(
+#                 frame,
+#                 label,
+#                 (tx + 3, ty - 3),
+#                 cv2.FONT_HERSHEY_SIMPLEX,
+#                 0.7,
+#                 (0, 255, 255),
+#                 2
+#             )
+
+#             if speed > SPEED_LIMIT and tid not in violations_done:
+#                 crop = frame[y1:y2, x1:x2]
+#                 fname = os.path.join(VIOLATION_FOLDER, f"{tid}_{frame_count}.jpg")
+#                 cv2.imwrite(fname, crop)
+#                 violations_done.add(tid)
+
+#     cv2.imshow("RTSP Speed Detection (CPU Optimized)",
+#                cv2.resize(frame, (1280,720)))
+
+#     frame_count += 1
+#     if cv2.waitKey(1) & 0xFF == 27:
+#         break
+
+# cap.release()
+# cv2.destroyAllWindows()
+
+
+import cv2
+import numpy as np
+import os
+import time
+from ultralytics import YOLO
+
+# ================= RTSP SETTINGS =================
+# IMPORTANT: encode @ as %40 in password
+#VIDEO_PATH = "rtsp://vivek:Vivek%40007@172.16.13.23:554/stream1"
+VIDEO_PATH = "video.mp4"
+# ================= SYSTEM SETTINGS =================
+SPEED_LIMIT = 20.0
+VIOLATION_FOLDER = "violations"
+os.makedirs(VIOLATION_FOLDER, exist_ok=True)
+
+# ================= REAL WORLD DIMENSIONS =================
+REAL_W = 10.0   # meters
+REAL_L = 90.0   # meters
+
+# ================= HOMOGRAPHY =================
+SRC = np.float32([
+    [820, 360],
+    [990, 360],
+    [1500, 1016],
+    [1100, 1016]
+])
+
+DST = np.float32([
+    [0, 0],
+    [REAL_W, 0],
+    [REAL_W, REAL_L],
+    [0, REAL_L]
+])
+
+H, _ = cv2.findHomography(SRC, DST)
+SRC_POLY = SRC.astype(np.int32)
+
+# ================= PERFORMANCE PARAMETERS =================
+FRAME_SCALE = 0.6              # smaller = faster
+DETECTION_INTERVAL = 3         # detect every N frames
+MAX_MISSING_FRAMES = 25
+
+SPEED_BIN = 1.0
+MAX_SPEED_STEP = 1.2
+SPEED_ALPHA = 0.2
+
+# ================= YOLO (CPU FRIENDLY) =================
+model = YOLO("yolov8n.pt")
+
+# ================= VIDEO CAPTURE =================
+os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "rtsp_transport;tcp"
+
+def open_rtsp():
+    cap = cv2.VideoCapture(VIDEO_PATH, cv2.CAP_FFMPEG)
+    cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+    return cap
+
+cap = open_rtsp()
+
+FPS = cap.get(cv2.CAP_PROP_FPS)
+if FPS <= 0:
+    FPS = 25
+FRAME_TIME = 1.0 / FPS
+
+# ================= TRACK DATA =================
+last_boxes = {}
+last_seen_frame = {}
+speeds = {}
+history = {}
+violations_done = set()
+
+# ================= HELPERS =================
+def inside_roi(pt, poly):
+    return cv2.pointPolygonTest(poly, pt, False) >= 0
+
+def stabilize_speed(tid, new_speed):
+    if tid not in speeds:
+        return round(new_speed / SPEED_BIN) * SPEED_BIN
+
+    prev = speeds[tid]
+    diff = new_speed - prev
+
+    if abs(diff) > MAX_SPEED_STEP:
+        new_speed = prev + np.sign(diff) * MAX_SPEED_STEP
+
+    return round(new_speed / SPEED_BIN) * SPEED_BIN
+
+# ================= MAIN LOOP =================
+frame_count = 0
+last_ok_time = time.time()
+
+while True:
+    ret, frame = cap.read()
+
+    # -------- RTSP RECOVERY --------
+    if not ret:
+        print("⚠ RTSP frame lost — reconnecting...")
+        cap.release()
+        time.sleep(0.5)
+        cap = open_rtsp()
+        continue
+
+    last_ok_time = time.time()
+
+    # -------- DETECTION --------
+    if frame_count % DETECTION_INTERVAL == 0:
+        small = cv2.resize(frame, (0, 0), fx=FRAME_SCALE, fy=FRAME_SCALE)
+
+        results = model.track(
+            small,
+            persist=True,
+            tracker="botsort.yaml",
+            conf=0.6,
+            classes=[2, 3, 5, 7],
+            iou=0.5,
+            verbose=False
+        )[0]
+
+        if results.boxes.id is not None:
+            for box, cls, tid in zip(
+                results.boxes.xyxy,
+                results.boxes.cls,
+                results.boxes.id
+            ):
+                tid = int(tid)
+                x1, y1, x2, y2 = map(int, box / FRAME_SCALE)
+
+                # -------- FOOT POINT --------
+                h = y2 - y1
+                foot_y = int(y2 - 0.08 * h)
+                if int(cls) == 7:
+                    foot_y = int(y2 - 0.12 * h)
+                elif int(cls) == 5:
+                    foot_y = int(y2 - 0.10 * h)
+
+                foot = (int((x1 + x2) // 2), foot_y)
+
+                if not inside_roi(foot, SRC_POLY):
+                    continue
+
+                world_pt = cv2.perspectiveTransform(
+                    np.array([[[foot[0], foot[1]]]], dtype=np.float32),
+                    H
+                )[0][0]
+
+                # -------- SPEED LOGIC --------
+                if tid not in history:
+                    history[tid] = []
+
+                history[tid].append((world_pt, frame_count))
+                history[tid] = history[tid][-20:]
+
+                if len(history[tid]) >= 12:
+                    p1, f1 = history[tid][0]
+                    p2, f2 = history[tid][-1]
+
+                    dist = abs(p2[1] - p1[1])  # meters
+                    dt = (f2 - f1) * FRAME_TIME
+
+                    if dt > 0 and dist > 0.5:
+                        raw_speed = (dist / dt) * 3.6
+
+                        if 3 < raw_speed < 100:
+                            prev = speeds.get(tid, raw_speed)
+                            smooth = SPEED_ALPHA * raw_speed + (1 - SPEED_ALPHA) * prev
+                            speeds[tid] = stabilize_speed(tid, smooth)
+
+                last_boxes[tid] = (x1, y1, x2, y2)
+                last_seen_frame[tid] = frame_count
+
+    # -------- CLEANUP LOST IDS --------
+    for tid in list(last_boxes.keys()):
+        if frame_count - last_seen_frame.get(tid, 0) > MAX_MISSING_FRAMES:
+            last_boxes.pop(tid, None)
+            last_seen_frame.pop(tid, None)
+            speeds.pop(tid, None)
+            history.pop(tid, None)
+            violations_done.discard(tid)
+
+    # -------- DRAW --------
+    cv2.polylines(frame, [SRC_POLY], True, (0, 0, 255), 2)
+
+    for tid, (x1, y1, x2, y2) in last_boxes.items():
+        cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 255, 0), 2)
+
+        if tid in speeds:
+            speed = speeds[tid]
+            cv2.putText(
+                frame,
+                f"ID {tid} {speed:.0f} km/h",
+                (x1, y1 - 10),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.7,
+                (0, 255, 255),
+                2
+            )
+
+            if speed > SPEED_LIMIT and tid not in violations_done:
+                crop = frame[y1:y2, x1:x2]
+                fname = os.path.join(VIOLATION_FOLDER, f"{tid}_{frame_count}.jpg")
+                cv2.imwrite(fname, crop)
+                violations_done.add(tid)
+
+    display = cv2.resize(frame, (1280, 720))
+    cv2.imshow("RTSP High Accuracy Speed Detection", display)
+
+    frame_count += 1
+    if cv2.waitKey(1) & 0xFF == 27:
+        break
+
+cap.release()
+cv2.destroyAllWindows()

@@ -1,0 +1,154 @@
+import cv2
+import math
+import numpy as np
+from ultralytics import YOLO
+from collections import deque
+import easyocr
+import os
+from datetime import datetime
+import csv
+
+# ---------------- SETTINGS ----------------
+VIDEO_PATH = "plant_vid_1.mp4"
+WINDOW_WIDTH = 960
+WINDOW_HEIGHT = 540
+SMOOTHING_WINDOW = 10
+SPEED_LIMIT = 80  # km/h
+
+# Calibrate these to real road dimensions (meters)
+ROAD_WIDTH = 10
+ROAD_LENGTH = 60
+
+# Road points for homography
+src_pts = np.array([[960, 686],[1246, 660],[1028, 394],[844, 408]], dtype=np.float32)
+dst_pts = np.array([[0, ROAD_LENGTH],[ROAD_WIDTH, ROAD_LENGTH],[ROAD_WIDTH, 0],[0, 0]], dtype=np.float32)
+H, _ = cv2.findHomography(src_pts, dst_pts)
+road_polygon = src_pts.astype(int)
+
+# ---------------- MODEL ----------------
+model = YOLO("yolov8n.pt")
+cap = cv2.VideoCapture(VIDEO_PATH)
+FPS = cap.get(cv2.CAP_PROP_FPS) or 30
+
+cv2.namedWindow("Speed Detection", cv2.WINDOW_NORMAL)
+cv2.resizeWindow("Speed Detection", WINDOW_WIDTH, WINDOW_HEIGHT)
+
+# ---------------- TRACKING ----------------
+track_history = {}  # tid -> deque of world points
+
+# ---------------- VIOLATION LOGGING ----------------
+os.makedirs("violations", exist_ok=True)
+log_file = "violations.csv"
+if not os.path.exists(log_file):
+    with open(log_file, "w", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(["Vehicle_ID", "License_Plate", "Max_Speed_kmh", "Time", "Image"])
+
+violated_vehicles = {}
+
+# ---------------- OCR ----------------
+reader = easyocr.Reader(['en'])
+
+# ---------------- HELPERS ----------------
+def project_point(pt):
+    p = np.array([[pt[0], pt[1], 1]], dtype=np.float32).T
+    dst = H @ p
+    dst /= dst[2]
+    return (dst[0][0], dst[1][0])
+
+def calculate_speed(history):
+    if len(history) < 2:
+        return 0
+    dist = 0
+    for i in range(1, len(history)):
+        dist += math.hypot(history[i][0]-history[i-1][0],
+                           history[i][1]-history[i-1][1])
+    time = (len(history)-1) / FPS
+    return (dist / time) * 3.6 if time > 0 else 0
+
+def point_inside_polygon(point, polygon):
+    return cv2.pointPolygonTest(polygon, point, False) >= 0
+
+def read_license_plate(image):
+    results = reader.readtext(image)
+    plates = [res[1] for res in results]
+    return " ".join(plates).strip()
+
+# ---------------- MAIN LOOP ----------------
+while cap.isOpened():
+    ret, frame = cap.read()
+    if not ret:
+        break
+
+    cv2.polylines(frame, [road_polygon], True, (255, 0, 0), 2)
+
+    results = model.track(frame, persist=True, conf=0.4, iou=0.5, verbose=False)
+
+    if results[0].boxes.id is None:
+        continue
+
+    boxes = results[0].boxes.xyxy.cpu().numpy()
+    classes = results[0].boxes.cls.cpu().numpy()
+    track_ids = results[0].boxes.id.cpu().numpy().astype(int)
+
+    vehicle_classes = [2, 5, 7]  # car, bus, truck
+
+    for box, cls, tid in zip(boxes, classes, track_ids):
+        if int(cls) not in vehicle_classes:
+            continue
+
+        x1, y1, x2, y2 = map(int, box)
+
+        # Use bottom-center instead of bbox center
+        cx = (x1 + x2) // 2
+        cy = y2
+
+        if not point_inside_polygon((cx, cy), road_polygon):
+            continue
+
+        world_pt = project_point((cx, cy))
+
+        if tid not in track_history:
+            track_history[tid] = deque(maxlen=SMOOTHING_WINDOW)
+
+        track_history[tid].append(world_pt)
+        speed = calculate_speed(track_history[tid])
+
+        # Draw bounding box and speed
+        cv2.rectangle(frame, (x1, y1), (x2, y2), (0,255,0), 2)
+        cv2.putText(frame, f"{int(speed)} km/h", (x1, y1-10),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0,0,255), 2)
+
+        # ---------------- SPEED VIOLATION ----------------
+        if speed > SPEED_LIMIT:
+            if tid not in violated_vehicles:
+                vehicle_img = frame[y1:y2, x1:x2].copy()
+                timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                img_path = f"violations/vehicle_{tid}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.jpg"
+                cv2.imwrite(img_path, vehicle_img)
+
+                plate = read_license_plate(vehicle_img)
+
+                violated_vehicles[tid] = {
+                    "plate": plate,
+                    "max_speed": int(speed),
+                    "time": timestamp,
+                    "img_path": img_path
+                }
+
+                with open(log_file, "a", newline="") as f:
+                    writer = csv.writer(f)
+                    writer.writerow([tid, plate, int(speed), timestamp, img_path])
+            else:
+                violated_vehicles[tid]["max_speed"] = max(
+                    violated_vehicles[tid]["max_speed"], int(speed)
+                )
+
+    frame_resized = cv2.resize(frame, (WINDOW_WIDTH, WINDOW_HEIGHT))
+    cv2.imshow("Speed Detection", frame_resized)
+
+    if cv2.waitKey(1) & 0xFF == ord('q'):
+        break
+
+cap.release()
+cv2.destroyAllWindows()

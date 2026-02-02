@@ -1,0 +1,15 @@
+# # Tuned for CCTV road traffic
+# track_thresh: 0.45        # lower = track weaker detections
+# match_thresh: 0.85        # higher = stricter ID matching
+# track_buffer: 40         # frames to keep lost tracks alive
+# frame_rate: 25           # match your CCTV FPS (20–30 typical)
+# min_box_area: 800        # ignore tiny detections (noise)
+# mot20: False
+
+# Tuned for CCTV road traffic
+track_thresh: 0.45        # lower = track weaker detections
+match_thresh: 0.85        # higher = stricter ID matching
+track_buffer: 40         # frames to keep lost tracks alive
+frame_rate: 25           # match your CCTV FPS (20–30 typical)
+min_box_area: 800        # ignore tiny detections (noise)
+mot20: False
